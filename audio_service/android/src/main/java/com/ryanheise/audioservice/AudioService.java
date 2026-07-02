@@ -283,6 +283,11 @@ public class AudioService extends MediaBrowserServiceCompat {
     private int shuffleMode;
     private boolean notificationCreated;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // Delay before leaving the foreground on pause, so that a short transient
+    // interruption (alarm, notification, brief audio-focus loss) that resumes
+    // quickly doesn't require an illegal background startForegroundService().
+    private static final long FOREGROUND_EXIT_DELAY_MS = 60_000;
+    private final Runnable exitForegroundRunnable = this::exitForegroundState;
     private VolumeProviderCompat volumeProvider;
 
     public AudioProcessingState getProcessingState() {
@@ -353,6 +358,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     }
 
     public void stop() {
+        handler.removeCallbacks(exitForegroundRunnable);
         deactivateMediaSession();
         stopSelf();
     }
@@ -360,6 +366,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        handler.removeCallbacks(exitForegroundRunnable);
         if (listener != null) {
             listener.onDestroy();
             listener = null;
@@ -703,6 +710,8 @@ public class AudioService extends MediaBrowserServiceCompat {
     }
 
     private void enterPlayingState() {
+        // Cancel any pending demotion so a quick resume keeps us in the foreground.
+        handler.removeCallbacks(exitForegroundRunnable);
         ContextCompat.startForegroundService(this, new Intent(AudioService.this, AudioService.class));
         if (!mediaSession.isActive())
             mediaSession.setActive(true);
@@ -714,7 +723,15 @@ public class AudioService extends MediaBrowserServiceCompat {
 
     private void exitPlayingState() {
         if (config.androidStopForegroundOnPause) {
-            exitForegroundState();
+            // The CPU wake lock isn't needed while paused, so release it now.
+            releaseWakeLock();
+            // Defer leaving the foreground. If this pause came from a transient
+            // interruption, playback resumes within a few seconds and we stay in
+            // the foreground the whole time, avoiding a background
+            // startForegroundService() on resume (denied on Android 12+). A
+            // genuine user pause still demotes once the grace period elapses.
+            handler.removeCallbacks(exitForegroundRunnable);
+            handler.postDelayed(exitForegroundRunnable, FOREGROUND_EXIT_DELAY_MS);
         }
     }
 
